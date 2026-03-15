@@ -1,8 +1,9 @@
 type Props = {
   array: number[]
+  highlight?: number[]
 }
 
-export default function ArrayVisualizer({ array }: Props) {
+export default function ArrayVisualizer({ array, highlight }: Props) {
 
   return (
     <div style={{ display: "flex", gap: 8 }}>
@@ -13,7 +14,9 @@ export default function ArrayVisualizer({ array }: Props) {
           style={{
             height: v * 20,
             width: 40,
-            background: "#3b82f6",
+            background: highlight?.includes(i)
+              ? "red"
+              : "steelblue",
             color: "white",
             display: "flex",
             alignItems: "end",
