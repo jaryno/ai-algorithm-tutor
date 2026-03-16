@@ -1,0 +1,255 @@
+// Module Worker: auto-instrument JS user code with tracer.* calls using Tree-sitter
+// Self-hosted ESM runtime and grammar WASMs
+// Requires:
+//   /vendor/web-tree-sitter/web-tree-sitter.js
+//   /vendor/web-tree-sitter/web-tree-sitter.wasm
+//   /grammars/tree-sitter-javascript.wasm
+
+/* eslint-disable no-restricted-globals */
+
+import * as WTS from '/vendor/web-tree-sitter/web-tree-sitter.js'
+const Parser = WTS.Parser
+const Language = (WTS.Language || (Parser && Parser.Language))
+
+let initialized = false
+let parser
+let jsLang = null
+let primaryArrayName = 'arr'
+
+function detectAlgoSignature(src, root) {
+  // Find function_declaration with name 'algo'
+  let fn = null
+  traverse(root, (node) => {
+    if (node.type === 'function_declaration') {
+      const nameNode = node.child(1) // function keyword (0), name (1)
+      if (nameNode && nameNode.type === 'identifier') {
+        const name = src.slice(nameNode.startIndex, nameNode.endIndex)
+        if (name === 'algo') fn = node
+      }
+    }
+  })
+  if (!fn) return { fn: null, arrParam: 'arr', hasTracerParam: false }
+  // parameters are in child field 'parameters'
+  const params = child(fn, 'parameters')
+  let arrParam = 'arr'
+  let hasTracerParam = false
+  if (params) {
+    // parameters node like: ( parameters (identifier) (identifier) )
+    const ids = []
+    for (let i = 0; i < params.namedChildCount; i++) {
+      const p = params.namedChild(i)
+      if (p && p.type === 'identifier') ids.push(src.slice(p.startIndex, p.endIndex))
+    }
+    if (ids.length > 0) arrParam = ids[0]
+    hasTracerParam = ids.includes('tracer')
+  }
+  return { fn, arrParam, hasTracerParam }
+}
+
+async function init() {
+  if (initialized) return
+  if (!Parser) throw new Error('web-tree-sitter: Parser not found in ESM (/vendor/web-tree-sitter/web-tree-sitter.js)')
+  await Parser.init({ locateFile: () => '/vendor/web-tree-sitter/web-tree-sitter.wasm' })
+  parser = new Parser()
+  jsLang = await (Language || Parser.Language).load('/grammars/tree-sitter-javascript.wasm')
+  initialized = true
+}
+
+// Utilities to work with node ranges on the original source text
+function textSlice(src, node) {
+  return src.slice(node.startIndex, node.endIndex)
+}
+
+function isType(node, type) { return node && node.type === type }
+
+function child(node, field) {
+  return node && typeof node.childForFieldName === 'function' ? node.childForFieldName(field) : null
+}
+
+// Collect edits as simple insertions { pos, text }
+function applyEdits(src, edits) {
+  // sort descending by position to keep offsets stable
+  const sorted = edits.sort((a, b) => b.pos - a.pos)
+  let out = src
+  for (const e of sorted) {
+    out = out.slice(0, e.pos) + e.text + out.slice(e.pos)
+  }
+  return out
+}
+
+// Simple walker
+function traverse(node, visit) {
+  visit(node)
+  const n = node.namedChildCount
+  for (let i = 0; i < n; i++) traverse(node.namedChild(i), visit)
+}
+
+function findParent(node, predicate) {
+  let p = node.parent
+  while (p) {
+    if (predicate(p)) return p
+    p = p.parent
+  }
+  return null
+}
+
+// Detect binary comparisons of two array subscripts on the same array identifier (assumes array is named 'arr')
+function instrumentComparisons(src, root, edits, arrName) {
+  traverse(root, (node) => {
+    if (node.type !== 'binary_expression') return
+    const left = child(node, 'left')
+    const right = child(node, 'right')
+    if (!isType(left, 'subscript_expression') || !isType(right, 'subscript_expression')) return
+    const leftObj = child(left, 'object')
+    const rightObj = child(right, 'object')
+    if (!leftObj || !rightObj) return
+    const arrNameL = textSlice(src, leftObj)
+    const arrNameR = textSlice(src, rightObj)
+    if (arrNameL !== arrNameR) return
+    if (arrNameL !== arrName) return
+    const leftIdx = child(left, 'index')
+    const rightIdx = child(right, 'index')
+    if (!leftIdx || !rightIdx) return
+    // crude operator check (between left and right tokens)
+    const opText = src.slice(left.endIndex, right.startIndex).trim()
+    if (!/[<>!=]=?|===|!==/.test(opText)) return
+    const iExpr = textSlice(src, leftIdx)
+    const jExpr = textSlice(src, rightIdx)
+    // Only insert before an if/while where this node is the condition, to avoid injecting inside expressions
+    const parentIf = findParent(node, (p) => p.type === 'if_statement')
+    if (parentIf) {
+      const cond = child(parentIf, 'condition')
+      if (cond && cond.id === node.id) {
+        const insert = `/*inst-compare*/ tracer.compare((${iExpr}), (${jExpr}), ${arrNameL});\n`
+        edits.push({ pos: parentIf.startIndex, text: insert })
+      }
+      return
+    }
+    const parentWhile = findParent(node, (p) => p.type === 'while_statement')
+    if (parentWhile) {
+      const cond = child(parentWhile, 'condition')
+      if (cond && cond.id === node.id) {
+        const insert = `/*inst-compare*/ tracer.compare((${iExpr}), (${jExpr}), ${arrNameL});\n`
+        edits.push({ pos: parentWhile.startIndex, text: insert })
+      }
+      return
+    }
+  })
+}
+
+// Instrument assignments to arr[index] with tracer.set(...)
+function instrumentSets(src, root, edits, arrName) {
+  traverse(root, (node) => {
+    if (node.type !== 'assignment_expression') return
+    const left = child(node, 'left')
+    if (!isType(left, 'subscript_expression')) return
+    // Only statements like: a[i] = ...; (expression_statement)
+    if (!node.parent || node.parent.type !== 'expression_statement') return
+    const obj = child(left, 'object')
+    const idx = child(left, 'index')
+    if (!obj || !idx) return
+    const objName = textSlice(src, obj)
+    if (objName !== arrName) return
+    const iExpr = textSlice(src, idx)
+    // Emit after assignment: tracer.set(i, arr[i], arr)
+    const after = `; /*inst-set*/ tracer.set((${iExpr}), (${objName}[(${iExpr})]), ${objName});`
+    edits.push({ pos: node.endIndex, text: after })
+  })
+}
+
+// Instrument for-loops to emit pointer('i', i, arr) at loop body start for simple block bodies
+function instrumentPointers(src, root, edits, arrName) {
+  traverse(root, (node) => {
+    if (node.type !== 'for_statement') return
+    const init = child(node, 'initializer')
+    const body = child(node, 'body')
+    if (!body) return
+    // Only handle block bodies: { ... }
+    if (body.type !== 'statement_block') return
+    // Find loop variable name if declared like: for (let i = 0; ...)
+    let varName = null
+    if (init && init.type === 'lexical_declaration') {
+      const declarator = init.namedChildCount > 0 ? init.namedChild(0) : null // variable_declarator
+      const id = declarator && child(declarator, 'name')
+      if (id) varName = textSlice(src, id)
+    }
+    if (!varName) return
+    const insertAt = body.startIndex + 1 // after '{'
+    const insert = `\n/*inst-pointer*/ tracer.pointer(${JSON.stringify(varName)}, (${varName}), ${arrName});\n`
+    edits.push({ pos: insertAt, text: insert })
+  })
+}
+
+// Detect simple two-statement swaps:
+//   arr[i] = arr[j];\n arr[j] = arr[i];  → insert tracer.swap(i, j, arr) after the second statement
+function instrumentSwaps(src, root, edits, arrName) {
+  traverse(root, (node) => {
+    if (node.type !== 'statement_block') return
+    const n = node.namedChildCount
+    for (let k = 0; k < n - 1; k++) {
+      const s1 = node.namedChild(k)
+      const s2 = node.namedChild(k + 1)
+      if (!s1 || !s2) continue
+      if (s1.type !== 'expression_statement' || s2.type !== 'expression_statement') continue
+      const a1 = s1.namedChildCount ? s1.namedChild(0) : null
+      const a2 = s2.namedChildCount ? s2.namedChild(0) : null
+      if (!a1 || !a2 || a1.type !== 'assignment_expression' || a2.type !== 'assignment_expression') continue
+      const l1 = child(a1, 'left'), r1 = child(a1, 'right')
+      const l2 = child(a2, 'left'), r2 = child(a2, 'right')
+      if (!l1 || !r1 || !l2 || !r2) continue
+      if (!isType(l1, 'subscript_expression') || !isType(l2, 'subscript_expression')) continue
+      if (!isType(r1, 'subscript_expression') || !isType(r2, 'subscript_expression')) continue
+      const l1Obj = child(l1, 'object'), r1Obj = child(r1, 'object')
+      const l2Obj = child(l2, 'object'), r2Obj = child(r2, 'object')
+      if (!l1Obj || !r1Obj || !l2Obj || !r2Obj) continue
+      const l1Name = textSlice(src, l1Obj)
+      const r1Name = textSlice(src, r1Obj)
+      const l2Name = textSlice(src, l2Obj)
+      const r2Name = textSlice(src, r2Obj)
+      if (l1Name !== arrName || l2Name !== arrName || r1Name !== arrName || r2Name !== arrName) continue
+      const iExpr = textSlice(src, child(l1, 'index'))
+      const jExpr = textSlice(src, child(l2, 'index'))
+      const r1Idx = textSlice(src, child(r1, 'index'))
+      const r2Idx = textSlice(src, child(r2, 'index'))
+      // Expect arr[i] = arr[j]; arr[j] = arr[i];
+      if (iExpr && jExpr && r1Idx === jExpr && r2Idx === iExpr) {
+        const after = `; /*inst-swap*/ tracer.swap((${iExpr}), (${jExpr}), ${arrName});`
+        edits.push({ pos: s2.endIndex, text: after })
+      }
+    }
+  })
+}
+
+self.onmessage = async (e) => {
+  const data = e && e.data
+  if (!data || data.type !== 'instrument') return
+  try {
+    await init()
+    const code = String(data.code || '')
+    parser.setLanguage(jsLang)
+    const tree = parser.parse(code)
+
+    const sig = detectAlgoSignature(code, tree.rootNode)
+    primaryArrayName = sig.arrParam || 'arr'
+
+    const edits = []
+    // If tracer is not a declared parameter of algo, expose it from arguments[1] at function start
+    if (sig.fn && !sig.hasTracerParam) {
+      const body = child(sig.fn, 'body')
+      if (body && body.type === 'statement_block') {
+        const insertAt = body.startIndex + 1
+        edits.push({ pos: insertAt, text: `\n/*inst-tracer*/ const tracer = arguments[1];\n` })
+      }
+    }
+
+    instrumentComparisons(code, tree.rootNode, edits, primaryArrayName)
+    instrumentSets(code, tree.rootNode, edits, primaryArrayName)
+    instrumentSwaps(code, tree.rootNode, edits, primaryArrayName)
+    instrumentPointers(code, tree.rootNode, edits, primaryArrayName)
+
+    const codeInstrumented = applyEdits(code, edits)
+    self.postMessage({ type: 'ok', codeInstrumented, hints: { editCount: edits.length } })
+  } catch (err) {
+    self.postMessage({ type: 'error', error: String(err && err.message || err) })
+  }
+}
