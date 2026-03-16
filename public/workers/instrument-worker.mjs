@@ -66,6 +66,12 @@ function child(node, field) {
   return node && typeof node.childForFieldName === 'function' ? node.childForFieldName(field) : null
 }
 
+function posLiteral(node) {
+  const s = node.startPosition || { row: 0, column: 0 }
+  const e = node.endPosition || { row: 0, column: 0 }
+  return `{ start: { row: ${s.row}, column: ${s.column} }, end: { row: ${e.row}, column: ${e.column} } }`
+}
+
 // Collect edits as simple insertions { pos, text }
 function applyEdits(src, edits) {
   // sort descending by position to keep offsets stable
@@ -119,8 +125,8 @@ function instrumentComparisons(src, root, edits, arrName) {
     const parentIf = findParent(node, (p) => p.type === 'if_statement')
     if (parentIf) {
       const cond = child(parentIf, 'condition')
-      if (cond && cond.id === node.id) {
-        const insert = `/*inst-compare*/ tracer.compare((${iExpr}), (${jExpr}), ${arrNameL});\n`
+      if (cond && node.startIndex >= cond.startIndex && node.endIndex <= cond.endIndex) {
+        const insert = `/*inst-compare*/ tracer.compare((${iExpr}), (${jExpr}), ${arrNameL}, ${posLiteral(node)});\n`
         edits.push({ pos: parentIf.startIndex, text: insert })
       }
       return
@@ -128,8 +134,8 @@ function instrumentComparisons(src, root, edits, arrName) {
     const parentWhile = findParent(node, (p) => p.type === 'while_statement')
     if (parentWhile) {
       const cond = child(parentWhile, 'condition')
-      if (cond && cond.id === node.id) {
-        const insert = `/*inst-compare*/ tracer.compare((${iExpr}), (${jExpr}), ${arrNameL});\n`
+      if (cond && node.startIndex >= cond.startIndex && node.endIndex <= cond.endIndex) {
+        const insert = `/*inst-compare*/ tracer.compare((${iExpr}), (${jExpr}), ${arrNameL}, ${posLiteral(node)});\n`
         edits.push({ pos: parentWhile.startIndex, text: insert })
       }
       return
@@ -152,7 +158,7 @@ function instrumentSets(src, root, edits, arrName) {
     if (objName !== arrName) return
     const iExpr = textSlice(src, idx)
     // Emit after assignment: tracer.set(i, arr[i], arr)
-    const after = `; /*inst-set*/ tracer.set((${iExpr}), (${objName}[(${iExpr})]), ${objName});`
+    const after = `; /*inst-set*/ tracer.set((${iExpr}), (${objName}[(${iExpr})]), ${objName}, ${posLiteral(node)});`
     edits.push({ pos: node.endIndex, text: after })
   })
 }
@@ -175,7 +181,7 @@ function instrumentPointers(src, root, edits, arrName) {
     }
     if (!varName) return
     const insertAt = body.startIndex + 1 // after '{'
-    const insert = `\n/*inst-pointer*/ tracer.pointer(${JSON.stringify(varName)}, (${varName}), ${arrName});\n`
+    const insert = `\n/*inst-pointer*/ tracer.pointer(${JSON.stringify(varName)}, (${varName}), ${arrName}, ${posLiteral(node)});\n`
     edits.push({ pos: insertAt, text: insert })
   })
 }
@@ -213,10 +219,72 @@ function instrumentSwaps(src, root, edits, arrName) {
       const r2Idx = textSlice(src, child(r2, 'index'))
       // Expect arr[i] = arr[j]; arr[j] = arr[i];
       if (iExpr && jExpr && r1Idx === jExpr && r2Idx === iExpr) {
-        const after = `; /*inst-swap*/ tracer.swap((${iExpr}), (${jExpr}), ${arrName});`
+        const after = `; /*inst-swap*/ tracer.swap((${iExpr}), (${jExpr}), ${arrName}, ${posLiteral(s2)});`
         edits.push({ pos: s2.endIndex, text: after })
       }
     }
+  })
+}
+
+// Detect destructuring swaps: [a[i], a[j]] = [a[j], a[i]]
+function instrumentDestructuringSwaps(src, root, edits, arrName) {
+  traverse(root, (node) => {
+    if (node.type !== 'expression_statement') return
+    const a = node.namedChildCount ? node.namedChild(0) : null
+    if (!a || a.type !== 'assignment_expression') return
+    const left = child(a, 'left')
+    const right = child(a, 'right')
+    if (!left || !right) return
+    if (left.type !== 'array_pattern' || right.type !== 'array') return
+    // Collect two elements from each side
+    const lElems = []
+    for (let i = 0; i < left.namedChildCount; i++) {
+      const el = left.namedChild(i)
+      if (el && el.type === 'subscript_expression') lElems.push(el)
+    }
+    const rElems = []
+    for (let i = 0; i < right.namedChildCount; i++) {
+      const el = right.namedChild(i)
+      if (el && el.type === 'subscript_expression') rElems.push(el)
+    }
+    if (lElems.length !== 2 || rElems.length !== 2) return
+    const l0Obj = child(lElems[0], 'object'); const l1Obj = child(lElems[1], 'object')
+    const r0Obj = child(rElems[0], 'object'); const r1Obj = child(rElems[1], 'object')
+    if (!l0Obj || !l1Obj || !r0Obj || !r1Obj) return
+    const l0Name = textSlice(src, l0Obj); const l1Name = textSlice(src, l1Obj)
+    const r0Name = textSlice(src, r0Obj); const r1Name = textSlice(src, r1Obj)
+    if (l0Name !== arrName || l1Name !== arrName || r0Name !== arrName || r1Name !== arrName) return
+    const l0Idx = textSlice(src, child(lElems[0], 'index'))
+    const l1Idx = textSlice(src, child(lElems[1], 'index'))
+    const r0Idx = textSlice(src, child(rElems[0], 'index'))
+    const r1Idx = textSlice(src, child(rElems[1], 'index'))
+    if (!l0Idx || !l1Idx || !r0Idx || !r1Idx) return
+    if (r0Idx === l1Idx && r1Idx === l0Idx) {
+      const after = `; /*inst-swap-d*/ tracer.swap((${l0Idx}), (${l1Idx}), ${arrName}, ${posLiteral(node)});`
+      edits.push({ pos: node.endIndex, text: after })
+    }
+  })
+}
+
+// Emit pointer at start of while-block body for a simple loop variable (e.g., j)
+function instrumentWhilePointers(src, root, edits, arrName) {
+  traverse(root, (node) => {
+    if (node.type !== 'while_statement') return
+    const body = child(node, 'body')
+    if (!body || body.type !== 'statement_block') return
+    const cond = child(node, 'condition')
+    if (!cond) return
+    // Find a simple identifier used in condition; prefer 'j'
+    let found = null
+    const ids = []
+    traverse(cond, (n) => {
+      if (n.type === 'identifier') ids.push(textSlice(src, n))
+    })
+    if (ids.includes('j')) found = 'j'; else if (ids.length > 0) found = ids[0]
+    if (!found) return
+    const insertAt = body.startIndex + 1
+    const insert = `\n/*inst-pointer-while*/ tracer.pointer(${JSON.stringify(found)}, (${found}), ${arrName}, ${posLiteral(node)});\n`
+    edits.push({ pos: insertAt, text: insert })
   })
 }
 
@@ -246,6 +314,8 @@ self.onmessage = async (e) => {
     instrumentSets(code, tree.rootNode, edits, primaryArrayName)
     instrumentSwaps(code, tree.rootNode, edits, primaryArrayName)
     instrumentPointers(code, tree.rootNode, edits, primaryArrayName)
+    instrumentDestructuringSwaps(code, tree.rootNode, edits, primaryArrayName)
+    instrumentWhilePointers(code, tree.rootNode, edits, primaryArrayName)
 
     const codeInstrumented = applyEdits(code, edits)
     self.postMessage({ type: 'ok', codeInstrumented, hints: { editCount: edits.length } })
