@@ -112,7 +112,7 @@ export default function ClientApp() {
         <input value={inputText} onChange={e => setInputText(e.target.value)} style={{ marginLeft: 8 }} />
       </label>
 
-      <Editor code={code} onChange={setCode} />
+      <Editor code={code} onChange={setCode} highlight={current?.highlight} />
 
       <div>
         <ArrayVisualizer array={array} highlight={highlight as number[]} />
