@@ -24,7 +24,8 @@ ctx.onmessage = (e: MessageEvent<InMsg>) => {
   if (type !== 'run') return
 
   try {
-    const banned = /(\bimport\b|\beval\b|\bFunction\b|\bfetch\b|XMLHttpRequest|WebSocket|postMessage|onmessage|self\W)/
+    // Expanded denylist for browser/node APIs we don't want inside the sandboxed function
+    const banned = /(\bimport\b|\beval\b|\bFunction\b|\bfetch\b|XMLHttpRequest|WebSocket|postMessage|onmessage|self\W|setTimeout|setInterval|globalThis|window|document|Atomics|SharedArrayBuffer|navigator|localStorage)/
     if (banned.test(code)) throw new Error('Forbidden constructs in code');
 
     const tracer = new Tracer()
@@ -38,6 +39,14 @@ ctx.onmessage = (e: MessageEvent<InMsg>) => {
     if (!fn) throw new Error('Please define function algo(arr, tracer) { ... }')
 
     const arr = Array.isArray(input) ? input.slice() : []
+    // Input caps for safety
+    const MAX_LEN = 5000
+    if (arr.length > MAX_LEN) throw new Error(`Input too large (max length ${MAX_LEN})`)
+    for (let i = 0; i < arr.length; i++) {
+      const v = arr[i]
+      if (!Number.isFinite(v)) throw new Error('Input must be an array of finite numbers')
+      if (Math.abs(v) > 1e12) throw new Error('Input values are too large in magnitude')
+    }
 
     withTimeout(2000, () => fn(arr, tracer))
 
