@@ -1,23 +1,28 @@
-import { Tracer } from "./tracer"
+import type { TraceEvent } from './trace'
 
-export function runUserCode(code: string){
+export function runUserCode(code: string, input: number[]): Promise<TraceEvent[]> {
 
-  const tracer = new Tracer()
+  return new Promise((resolve, reject) => {
+    const worker = new Worker(new URL('./worker.ts', import.meta.url))
 
-  const fn = new Function(
-    "tracer",
-    `
-      ${code}
-      
-      return bubbleSort
-    `
-  )(tracer)
+    const timeout = setTimeout(() => {
+      worker.terminate()
+      reject(new Error('Execution timed out'))
+    }, 5000)
 
-  const arr = [5,3,8,1]
+    worker.onmessage = (e: MessageEvent<any>) => {
+      const msg = e.data
+      if (msg.type === 'ok') {
+        clearTimeout(timeout)
+        worker.terminate()
+        resolve(msg.steps as TraceEvent[])
+      } else if (msg.type === 'error') {
+        clearTimeout(timeout)
+        worker.terminate()
+        reject(new Error(msg.error))
+      }
+    }
 
-  fn(arr, tracer)
-
-  console.log(tracer, fn)
-
-  return tracer.steps
+    worker.postMessage({ type: 'run', code, input })
+  })
 }
