@@ -15,13 +15,13 @@ type Props = {
 
 export default function PlayerControls({ step, max, onNext, onPrev, onReset, handleRun, playing, onPlayToggle, speed, onSpeedChange, onJump }: Props) {
   return (
-    <div style={{ marginTop: 20, display: 'grid', gap: 8 }}>
+    <div style={{ marginTop: 20, display: 'grid', gap: 8 }} data-testid="controls">
       <div style={{ display: 'flex', gap: 8, alignItems: 'center' }}>
-        <button onClick={handleRun}>Run</button>
-        <button onClick={onPrev} disabled={step <= 0}>Prev</button>
-        <button onClick={onNext} disabled={step >= max}>Next</button>
-        <button onClick={onReset}>Reset</button>
-        <button onClick={onPlayToggle} disabled={max <= 0}>{playing ? 'Pause' : 'Play'}</button>
+        <button onClick={handleRun} data-testid="btn-run">Run</button>
+        <button onClick={onPrev} disabled={step <= 0} data-testid="btn-prev">Prev</button>
+        <button onClick={onNext} disabled={step >= max} data-testid="btn-next">Next</button>
+        <button onClick={onReset} data-testid="btn-reset">Reset</button>
+        <button onClick={onPlayToggle} disabled={max <= 0} data-testid="btn-play">{playing ? 'Pause' : 'Play'}</button>
         <span style={{ marginLeft: 10 }}>{step}/{max}</span>
       </div>
       <div style={{ display: 'flex', gap: 12, alignItems: 'center' }}>
@@ -34,6 +34,7 @@ export default function PlayerControls({ step, max, onNext, onPrev, onReset, han
             value={Math.min(step, Math.max(max, 0))}
             onChange={(e) => onJump(Number(e.target.value))}
             style={{ width: 240 }}
+            data-testid="step-range"
           />
         </label>
         <label style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
