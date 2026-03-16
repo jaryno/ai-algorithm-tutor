@@ -15,6 +15,8 @@ let initialized = false
 let parser
 let jsLang = null
 let primaryArrayName = 'arr'
+// Track inserted comparison emits to avoid duplicates for the same node/parent span
+const insertedCompareKeys = new Set()
 
 function detectAlgoSignature(src, root) {
   // Find function_declaration with name 'algo'
@@ -126,8 +128,11 @@ function instrumentComparisons(src, root, edits, arrName) {
     if (parentIf) {
       const cond = child(parentIf, 'condition')
       if (cond && node.startIndex >= cond.startIndex && node.endIndex <= cond.endIndex) {
+        const key = `if:${parentIf.startIndex}:${node.startIndex}-${node.endIndex}`
+        if (insertedCompareKeys.has(key)) return
         const insert = `/*inst-compare*/ tracer.compare((${iExpr}), (${jExpr}), ${arrNameL}, ${posLiteral(node)});\n`
         edits.push({ pos: parentIf.startIndex, text: insert })
+        insertedCompareKeys.add(key)
       }
       return
     }
@@ -135,8 +140,11 @@ function instrumentComparisons(src, root, edits, arrName) {
     if (parentWhile) {
       const cond = child(parentWhile, 'condition')
       if (cond && node.startIndex >= cond.startIndex && node.endIndex <= cond.endIndex) {
+        const key = `while:${parentWhile.startIndex}:${node.startIndex}-${node.endIndex}`
+        if (insertedCompareKeys.has(key)) return
         const insert = `/*inst-compare*/ tracer.compare((${iExpr}), (${jExpr}), ${arrNameL}, ${posLiteral(node)});\n`
         edits.push({ pos: parentWhile.startIndex, text: insert })
+        insertedCompareKeys.add(key)
       }
       return
     }
@@ -181,7 +189,7 @@ function instrumentPointers(src, root, edits, arrName) {
     }
     if (!varName) return
     const insertAt = body.startIndex + 1 // after '{'
-    const insert = `\n/*inst-pointer*/ tracer.pointer(${JSON.stringify(varName)}, (${varName}), ${arrName}, ${posLiteral(node)});\n`
+    const insert = `\n/*inst-pointer*/ tracer.pointer(${JSON.stringify(varName)}, (${varName}), ${arrName}, ${posLiteral(node)}); /*inst-check*/ if((__inst_budget=(__inst_budget+1)|0)>5000000){ throw new Error('Loop iteration budget exceeded') }\n`
     edits.push({ pos: insertAt, text: insert })
   })
 }
@@ -283,7 +291,47 @@ function instrumentWhilePointers(src, root, edits, arrName) {
     if (ids.includes('j')) found = 'j'; else if (ids.length > 0) found = ids[0]
     if (!found) return
     const insertAt = body.startIndex + 1
-    const insert = `\n/*inst-pointer-while*/ tracer.pointer(${JSON.stringify(found)}, (${found}), ${arrName}, ${posLiteral(node)});\n`
+    const insert = `\n/*inst-pointer-while*/ tracer.pointer(${JSON.stringify(found)}, (${found}), ${arrName}, ${posLiteral(node)}); /*inst-check*/ if((__inst_budget=(__inst_budget+1)|0)>5000000){ throw new Error('Loop iteration budget exceeded') }\n`
+    edits.push({ pos: insertAt, text: insert })
+  })
+}
+
+// Selection sort helpers: emit pointer('min', minIdx) when min index variable is updated
+function instrumentSelectionMinPointer(src, root, edits, arrName) {
+  traverse(root, (node) => {
+    if (node.type !== 'if_statement') return
+    const cond = child(node, 'condition')
+    if (!cond) return
+    // Look for pattern: a[j] < a[min] (both subscript_expression on same array)
+    let hasArrayCompare = false
+    traverse(cond, (n) => {
+      if (n.type !== 'binary_expression') return
+      const L = child(n, 'left'), R = child(n, 'right')
+      if (!isType(L, 'subscript_expression') || !isType(R, 'subscript_expression')) return
+      const lObj = child(L, 'object'), rObj = child(R, 'object')
+      if (!lObj || !rObj) return
+      const lName = textSlice(src, lObj), rName = textSlice(src, rObj)
+      if (lName === arrName && rName === arrName) {
+        const between = src.slice(L.endIndex, R.startIndex).trim()
+        if (/</.test(between)) hasArrayCompare = true
+      }
+    })
+    if (!hasArrayCompare) return
+    // Inside consequent, detect assignment: min = j;
+    const cons = child(node, 'consequence')
+    if (!cons) return
+    let assignedName = null
+    traverse(cons, (n) => {
+      if (n.type === 'assignment_expression') {
+        const L = child(n, 'left')
+        if (L && L.type === 'identifier') {
+          assignedName = textSlice(src, L)
+        }
+      }
+    })
+    if (!assignedName) return
+    const insertAt = cons.startIndex + 1
+    const insert = `\n/*inst-pointer-min*/ tracer.pointer('min', (${assignedName}), ${arrName}, ${posLiteral(node)});\n`
     edits.push({ pos: insertAt, text: insert })
   })
 }
@@ -306,7 +354,8 @@ self.onmessage = async (e) => {
       const body = child(sig.fn, 'body')
       if (body && body.type === 'statement_block') {
         const insertAt = body.startIndex + 1
-        edits.push({ pos: insertAt, text: `\n/*inst-tracer*/ const tracer = arguments[1];\n` })
+        // Also inject a simple iteration budget guard utilities
+        edits.push({ pos: insertAt, text: `\n/*inst-tracer*/ const tracer = arguments[1];\n/*inst-budget-decl*/ let __inst_budget = 0; const __inst_check = () => { if((__inst_budget = (__inst_budget + 1) | 0) > 5000000) { throw new Error('Loop iteration budget exceeded') } };\n` })
       }
     }
 
@@ -316,6 +365,7 @@ self.onmessage = async (e) => {
     instrumentPointers(code, tree.rootNode, edits, primaryArrayName)
     instrumentDestructuringSwaps(code, tree.rootNode, edits, primaryArrayName)
     instrumentWhilePointers(code, tree.rootNode, edits, primaryArrayName)
+    instrumentSelectionMinPointer(code, tree.rootNode, edits, primaryArrayName)
 
     const codeInstrumented = applyEdits(code, edits)
     self.postMessage({ type: 'ok', codeInstrumented, hints: { editCount: edits.length } })
@@ -323,3 +373,28 @@ self.onmessage = async (e) => {
     self.postMessage({ type: 'error', error: String(err && err.message || err) })
   }
 }
+
+// Optional: asset health-check endpoint for reliability diagnostics
+self.addEventListener('message', async (e) => {
+  const data = e && e.data
+  if (!data || data.type !== 'assets') return
+  try {
+    const urls = [
+      '/vendor/web-tree-sitter/web-tree-sitter.js',
+      '/vendor/web-tree-sitter/web-tree-sitter.wasm',
+      '/grammars/tree-sitter-javascript.wasm'
+    ]
+    const missing = []
+    for (const u of urls) {
+      const r = await fetch(u, { method: 'HEAD' })
+      if (!r.ok) missing.push(u)
+    }
+    if (missing.length) {
+      self.postMessage({ type: 'assets', ok: false, missing })
+    } else {
+      self.postMessage({ type: 'assets', ok: true })
+    }
+  } catch (err) {
+    self.postMessage({ type: 'assets', ok: false, error: String(err && err.message || err) })
+  }
+})
