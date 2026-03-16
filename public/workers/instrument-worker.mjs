@@ -234,6 +234,71 @@ function instrumentSwaps(src, root, edits, arrName) {
   })
 }
 
+// Detect temp-var three-statement swaps inside a block, e.g.:
+//   t = a[i];
+//   a[i] = a[j];
+//   a[j] = t;
+function instrumentTempVarSwaps(src, root, edits, arrName) {
+  traverse(root, (node) => {
+    if (node.type !== 'statement_block') return
+    const n = node.namedChildCount
+    for (let k = 0; k < n - 2; k++) {
+      const s1 = node.namedChild(k)
+      const s2 = node.namedChild(k + 1)
+      const s3 = node.namedChild(k + 2)
+      if (!s1 || !s2 || !s3) continue
+      if (s1.type !== 'expression_statement' || s2.type !== 'expression_statement' || s3.type !== 'expression_statement') continue
+      const a1 = s1.namedChildCount ? s1.namedChild(0) : null
+      const a2 = s2.namedChildCount ? s2.namedChild(0) : null
+      const a3 = s3.namedChildCount ? s3.namedChild(0) : null
+      if (!a1 || !a2 || !a3) continue
+      if (a1.type !== 'assignment_expression' || a2.type !== 'assignment_expression' || a3.type !== 'assignment_expression') continue
+
+      const l1 = child(a1, 'left'), r1 = child(a1, 'right')
+      const l2 = child(a2, 'left'), r2 = child(a2, 'right')
+      const l3 = child(a3, 'left'), r3 = child(a3, 'right')
+      if (!l1 || !r1 || !l2 || !r2 || !l3 || !r3) continue
+
+      // First assignment: tempVar = arr[i]
+      if (l1.type !== 'identifier' || r1.type !== 'subscript_expression') continue
+      const tempVar = textSlice(src, l1)
+      const r1Obj = child(r1, 'object')
+      const r1Idx = child(r1, 'index')
+      if (!r1Obj || !r1Idx) continue
+      const r1Name = textSlice(src, r1Obj)
+      if (r1Name !== arrName) continue
+      const iExpr = textSlice(src, r1Idx)
+
+      // Second: arr[i] = arr[j]
+      if (l2.type !== 'subscript_expression' || r2.type !== 'subscript_expression') continue
+      const l2Obj = child(l2, 'object'), l2Idx = child(l2, 'index')
+      const r2Obj = child(r2, 'object'), r2Idx = child(r2, 'index')
+      if (!l2Obj || !l2Idx || !r2Obj || !r2Idx) continue
+      const l2Name = textSlice(src, l2Obj)
+      const r2Name = textSlice(src, r2Obj)
+      if (l2Name !== arrName || r2Name !== arrName) continue
+      const i2Expr = textSlice(src, l2Idx)
+      const jExpr = textSlice(src, r2Idx)
+      if (i2Expr !== iExpr) continue // must write back to the same i
+
+      // Third: arr[j] = tempVar
+      if (l3.type !== 'subscript_expression' || r3.type !== 'identifier') continue
+      const l3Obj = child(l3, 'object'), l3Idx = child(l3, 'index')
+      if (!l3Obj || !l3Idx) continue
+      const l3Name = textSlice(src, l3Obj)
+      const j2Expr = textSlice(src, l3Idx)
+      const r3Name = textSlice(src, r3)
+      if (l3Name !== arrName) continue
+      if (r3Name !== tempVar) continue
+      if (j2Expr !== jExpr) continue
+
+      // Looks like a valid temp swap; emit after the third statement
+      const after = `; /*inst-swap-tmp*/ tracer.swap((${iExpr}), (${jExpr}), ${arrName}, ${posLiteral(s3)});`
+      edits.push({ pos: s3.endIndex, text: after })
+    }
+  })
+}
+
 // Detect destructuring swaps: [a[i], a[j]] = [a[j], a[i]]
 function instrumentDestructuringSwaps(src, root, edits, arrName) {
   traverse(root, (node) => {
@@ -362,6 +427,7 @@ self.onmessage = async (e) => {
     instrumentComparisons(code, tree.rootNode, edits, primaryArrayName)
     instrumentSets(code, tree.rootNode, edits, primaryArrayName)
     instrumentSwaps(code, tree.rootNode, edits, primaryArrayName)
+    instrumentTempVarSwaps(code, tree.rootNode, edits, primaryArrayName)
     instrumentPointers(code, tree.rootNode, edits, primaryArrayName)
     instrumentDestructuringSwaps(code, tree.rootNode, edits, primaryArrayName)
     instrumentWhilePointers(code, tree.rootNode, edits, primaryArrayName)
