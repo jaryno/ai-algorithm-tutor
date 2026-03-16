@@ -401,6 +401,55 @@ function instrumentSelectionMinPointer(src, root, edits, arrName) {
   })
 }
 
+// Selection sort: if developer wrote a conditional `if (minIdx !== i) { ... }`
+// but did not include an explicit swap inside, conservatively emit a single
+// swap(i, minIdx) at the end of the consequent. We skip if we detect any
+// array-element writes or known swap patterns inside the consequent to avoid duplicates.
+function instrumentSelectionFinalSwap(src, root, edits, arrName) {
+  traverse(root, (node) => {
+    if (node.type !== 'if_statement') return
+    const cond = child(node, 'condition')
+    const cons = child(node, 'consequence')
+    if (!cond || !cons) return
+
+    // Match simple inequality between two identifiers, e.g., (minIdx !== i)
+    let leftId = null, rightId = null
+    if (cond.type === 'binary_expression') {
+      const L = child(cond, 'left'), R = child(cond, 'right')
+      const opText = src.slice((L ? L.endIndex : cond.startIndex), (R ? R.startIndex : cond.endIndex)).trim()
+      if (L && R && L.type === 'identifier' && R.type === 'identifier' && /!==|!=/.test(opText)) {
+        leftId = textSlice(src, L)
+        rightId = textSlice(src, R)
+      }
+    }
+    if (!leftId || !rightId) return
+
+    // Heuristic: one of these should be the outer index (e.g., i), the other minIdx.
+    // We don’t validate they are declared loop indices here (safe: emit only if no writes inside body).
+
+    // If the consequent contains any subscript assignments or known swap shapes, skip (others already handle it)
+    let hasWriteOrSwap = false
+    traverse(cons, (n) => {
+      if (hasWriteOrSwap) return
+      if (n.type === 'assignment_expression') {
+        const L = child(n, 'left'), R = child(n, 'right')
+        if (L && L.type === 'subscript_expression') hasWriteOrSwap = true
+        // simple destructuring swap pattern `[a[i], a[j]] = [a[j], a[i]]`
+        if (L && L.type === 'array_pattern') hasWriteOrSwap = true
+        // temp-var id = a[i]
+        if (L && L.type === 'identifier' && R && R.type === 'subscript_expression') hasWriteOrSwap = true
+      }
+    })
+    if (hasWriteOrSwap) return
+
+    // Emit a conservative swap using the two identifiers as indices if they look like simple names
+    const insertAt = cons.endIndex
+    const hi = posLiteral(node)
+    const text = `\n/*inst-swap-min*/ tracer.swap((${rightId}), (${leftId}), ${arrName}, ${hi});` // prefer (i, minIdx) 
+    edits.push({ pos: insertAt, text })
+  })
+}
+
 self.onmessage = async (e) => {
   const data = e && e.data
   if (!data || data.type !== 'instrument') return
@@ -432,6 +481,7 @@ self.onmessage = async (e) => {
     instrumentDestructuringSwaps(code, tree.rootNode, edits, primaryArrayName)
     instrumentWhilePointers(code, tree.rootNode, edits, primaryArrayName)
     instrumentSelectionMinPointer(code, tree.rootNode, edits, primaryArrayName)
+    instrumentSelectionFinalSwap(code, tree.rootNode, edits, primaryArrayName)
 
     const codeInstrumented = applyEdits(code, edits)
     self.postMessage({ type: 'ok', codeInstrumented, hints: { editCount: edits.length } })
