@@ -8,19 +8,26 @@ export type TraceEvent =
 export class Tracer {
   steps: TraceEvent[] = []
   private snap(a: number[]) { return [...a] }
+  private static readonly MAX_STEPS = 50_000
+  private add(e: TraceEvent) {
+    if (this.steps.length >= Tracer.MAX_STEPS) {
+      throw new Error('Step quota exceeded')
+    }
+    this.steps.push(e)
+  }
   compare(i: number, j: number, a: number[]) {
-    this.steps.push({ type: 'compare', i, j, array: this.snap(a) })
+    this.add({ type: 'compare', i, j, array: this.snap(a) })
   }
   swap(i: number, j: number, a: number[]) {
-    this.steps.push({ type: 'swap', i, j, array: this.snap(a) })
+    this.add({ type: 'swap', i, j, array: this.snap(a) })
   }
   set(i: number, value: number, a: number[]) {
-    this.steps.push({ type: 'set', i, value, array: this.snap(a) })
+    this.add({ type: 'set', i, value, array: this.snap(a) })
   }
   pointer(name: string, index: number, a: number[]) {
-    this.steps.push({ type: 'pointer', name, index, array: this.snap(a) })
+    this.add({ type: 'pointer', name, index, array: this.snap(a) })
   }
   log(message: string, a: number[]) {
-    this.steps.push({ type: 'log', message, array: this.snap(a) })
+    this.add({ type: 'log', message, array: this.snap(a) })
   }
 }

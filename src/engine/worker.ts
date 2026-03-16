@@ -29,13 +29,6 @@ ctx.onmessage = (e: MessageEvent<InMsg>) => {
 
     const tracer = new Tracer()
 
-    const MAX_STEPS = 50000
-    const origPush = tracer.steps.push.bind(tracer.steps)
-    tracer.steps.push = (...args: any[]) => {
-      if (tracer.steps.length >= MAX_STEPS) throw new Error('Step quota exceeded')
-      return origPush(...args)
-    }
-
     const factory = new Function(
       'tracer',
       `"use strict";\n${code}\n;return (typeof algo==='function'? algo : null);`

@@ -5,20 +5,21 @@ import ArrayVisualizer from '@/src/components/ArrayVisualizer'
 import PlayerControls from '@/src/components/PlayerControls'
 import { runUserCode } from '@/src/engine/runUserCode'
 import type { TraceEvent } from '@/src/engine/trace'
+import { instrumentCode } from '@/src/ast/instrument'
 
 const DEFAULT_CODE = `
-function algo(arr, tracer) {
-  // Example: bubble sort using the guided tracer API
+function algo(arr) {
+  // Bubble sort (plain code, no tracer calls needed)
   for (let i = 0; i < arr.length; i++) {
     for (let j = 0; j < arr.length - i - 1; j++) {
-      tracer.compare(j, j+1, arr)
-      if (arr[j] > arr[j+1]) {
-        const t = arr[j]; arr[j] = arr[j+1]; arr[j+1] = t
-        tracer.swap(j, j+1, arr)
+      if (arr[j] > arr[j + 1]) {
+        const t = arr[j];
+        arr[j] = arr[j + 1];
+        arr[j + 1] = t;
       }
     }
   }
-  return arr
+  return arr;
 }
 `
 
@@ -34,46 +35,24 @@ export default function ClientApp() {
   const [status, setStatus] = useState<string>('')
   const [playing, setPlaying] = useState(false)
   const [speed, setSpeed] = useState(4) // steps per second
-  const [parseStatus, setParseStatus] = useState<string>('')
-  const [parsePreview, setParsePreview] = useState<string>('')
-  const [parseStats, setParseStats] = useState<{ nodeCount: number } | null>(null)
 
   const handleRun = async () => {
-    setStatus('Running...')
+    setStatus('Instrumenting...')
     setStep(0)
     setPlaying(false)
     try {
-      const out = await runUserCode(code, inputArray)
+      const { code: code2, hints } = await instrumentCode(code)
+      setStatus(`Instrumented (edits: ${hints?.editCount ?? 0}). Running...`)
+
+      const out = await runUserCode(code2, inputArray)
       setSteps(out)
-      setStatus(`OK: ${out.length} steps`)
+      setStatus(`OK (instrumented): ${out.length} steps`)
     } catch (e: any) {
       setSteps([])
-      setStatus(`Error: ${e.message}`)
+      setStatus(`Instrumentation error: ${e.message}`)
     }
   }
 
-  const handleParse = async () => {
-    setParseStatus('Parsing with Tree-sitter...')
-    setParsePreview('')
-    setParseStats(null)
-    try {
-      // Dynamic import to avoid pulling parse/worker into the initial bundle
-      const { parseWithTreeSitter } = await import('@/src/ast/parse')
-      const { tree, stats } = await parseWithTreeSitter(code, 'javascript')
-      setParseStats(stats)
-      // Build a tiny preview: root type and first-level children types (up to 10)
-      const childTypes = (tree.children || []).slice(0, 10).map((c: any) => c.type)
-      const preview = `root: ${tree.type}  |  children[0..${childTypes.length}): ${childTypes.join(', ')}`
-      setParsePreview(preview)
-      setParseStatus('Parsed OK')
-    } catch (e: any) {
-      let msg = String(e?.message || e)
-      if (/Missing grammar/.test(msg)) {
-        msg += ' — Please place the required WASM grammar files under public/grammars (tree-sitter-javascript.wasm, tree-sitter-typescript.wasm).'
-      }
-      setParseStatus(`Parse error: ${msg}`)
-    }
-  }
 
   const current = steps[step]
   const array = current?.array ?? inputArray
@@ -153,14 +132,7 @@ export default function ClientApp() {
         onJump={(v) => setStep(v)}
       />
 
-      <div style={{ display: 'flex', gap: 8, alignItems: 'center' }}>
-        <button onClick={handleParse}>Parse (Tree-sitter)</button>
-        {parseStatus && <span>{parseStatus}</span>}
-        {parseStats && <span>Nodes: {parseStats.nodeCount}</span>}
-      </div>
-      {parsePreview && (
-        <pre style={{ background: '#111', color: '#ccc', padding: 8, whiteSpace: 'pre-wrap' }}>{parsePreview}</pre>
-      )}
+      {/* Run is always instrumented now */}
 
       <div style={{ display: 'flex', gap: 16, alignItems: 'center' }}>
         <strong>{status}</strong>
