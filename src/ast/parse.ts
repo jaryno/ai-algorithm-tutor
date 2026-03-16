@@ -8,9 +8,21 @@ export type TSitterTree = {
 }
 
 export async function parseWithTreeSitter(code: string, language: TSitterLang): Promise<{ tree: TSitterTree; stats: { nodeCount: number } }> {
-  const worker = new Worker(new URL('./parseWorker.ts', import.meta.url))
+  const worker = new Worker('/workers/parse-worker.mjs', { type: 'module' } as any)
   return new Promise((resolve, reject) => {
     const t = setTimeout(() => { worker.terminate(); reject(new Error('Parse timeout')) }, 8000)
+    const fail = (msg: string) => {
+      clearTimeout(t)
+      try { worker.terminate() } catch {}
+      reject(new Error(msg))
+    }
+
+    worker.onerror = (e: any) => {
+      fail(`Parse worker error: ${e?.message || e}`)
+    }
+    worker.onmessageerror = (e: any) => {
+      fail(`Parse worker message error: ${e?.message || e}`)
+    }
     worker.onmessage = (e: MessageEvent<any>) => {
       clearTimeout(t)
       worker.terminate()
